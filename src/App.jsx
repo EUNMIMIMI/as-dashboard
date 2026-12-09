@@ -260,6 +260,19 @@ const DASHBOARD_CONFIG = [
   { status: '종결', label: '종결', icon: Archive, hex: '#9ADBC5' }
 ];
 
+// 수주번호 → 사업부 판별 (기존에 3곳에서 규칙이 서로 달랐던 것을 하나로 통일)
+const getBUFromOrderNumber = (orderNumber) => {
+  const orderNum = (orderNumber || '').toUpperCase().trim();
+  if (!orderNum) return '';
+  if (orderNum.startsWith('P1')) return 'PMD';
+  if (orderNum.startsWith('UHP') || orderNum.startsWith('SMT')) return 'SMT';
+  if (orderNum.startsWith('P3') || orderNum.startsWith('PG')) return 'PG';
+  if (orderNum.startsWith('P4')) return 'PT';
+  if (orderNum.startsWith('T')) return 'TMD';
+  if (orderNum.startsWith('F')) return 'FLD';
+  return '';
+};
+
 const generateNextAsNumber = (currentData) => {
   const currentYear = new Date().getFullYear().toString().slice(-2);
   const prefix = `WQ-2821-01-${currentYear}-`;
@@ -933,7 +946,7 @@ export default function App() {
        let histComp = 0;
        let isHistorical = false;
        
-       TREND_UNITS.forEach(bu => {
+       allowedTrendUnits.forEach(bu => {
           if (HISTORICAL_YEARLY[bu]?.[y]) {
              histTotal += HISTORICAL_YEARLY[bu][y].total;
              histComp += HISTORICAL_YEARLY[bu][y].complaint;
@@ -1110,13 +1123,18 @@ export default function App() {
     }).filter(buStat => buStat.totalCauses > 0 || buStat.totalProcesses > 0);
   }, [allowedProcessedData, allowedFixedUnits]);
 
+  const allowedRawData = useMemo(() => {
+    if (!currentUserRole || currentUserRole.tabs === 'ALL') return processedData;
+    return processedData.filter(item => currentUserRole.tabs.includes(item.businessUnit));
+  }, [processedData, currentUserRole]);
+
   const complianceStats = useMemo(() => {
     const stats = {};
     FIXED_UNITS_ORDER.forEach(bu => {
       stats[bu] = { total: 0, onTime: 0, delayed: 0, totalDelayDays: 0 };
     });
 
-    processedData.forEach(item => {
+    allowedRawData.forEach(item => {
       if (item.currentStatus === '종결' && FIXED_UNITS_ORDER.includes(item.businessUnit)) {
         const bu = item.businessUnit;
         stats[bu].total++;
@@ -1134,8 +1152,8 @@ export default function App() {
       onTimeRate: s.total > 0 ? ((s.onTime / s.total) * 100).toFixed(1) : 0,
       delayRate: s.total > 0 ? ((s.delayed / s.total) * 100).toFixed(1) : 0,
       avgDelay: s.delayed > 0 ? (s.totalDelayDays / s.delayed).toFixed(1) : 0
-    }));
-  }, [processedData]);
+    })).filter(s => allowedFixedUnits.includes(s.unit));
+  }, [allowedRawData, allowedFixedUnits]);
 
   const visibleBusinessUnits = useMemo(() => {
     if (!currentUserRole) return [];
@@ -1211,6 +1229,14 @@ export default function App() {
       return true;
     });
   }, [tabFilteredData, activeTab, filterAgency, filterModel, filterExcludeReport, searchQuery, selectedDashboardStatus]);
+
+  // 내보내기 대상: 보고서/집계 탭은 권한 범위 전체(접수번호가 같아도 모델별 행을 모두 포함), 그 외는 현재 필터 결과
+  const exportTargetData = (activeTab === '집계' || activeTab === '보고서') ? tabFilteredData : filteredData;
+
+  // 필터·검색·상태 카드가 바뀌면 1페이지로 이동 (빈 페이지가 보이는 문제 방지)
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [activeTab, filterAgency, filterModel, filterExcludeReport, searchQuery, selectedDashboardStatus, filterPtBoard]);
 
   const renderStatusBadge = (row) => {
     const status = row.currentStatus || '접수 대기';
@@ -1302,15 +1328,8 @@ export default function App() {
           newData.agencyName = existingRecord.agencyName || '';
           newData.companyName = existingRecord.companyName || '';
           
-          if (existingRecord.orderNumber) {
-            const orderNum = existingRecord.orderNumber.toUpperCase();
-            if (orderNum.startsWith('P1')) newData.businessUnit = 'PMD';
-            else if (orderNum.startsWith('UHP') || orderNum.startsWith('P3')) newData.businessUnit = 'PG';
-            else if (orderNum.startsWith('P4')) newData.businessUnit = 'PT';
-            else if (orderNum.startsWith('T')) newData.businessUnit = 'TMD';
-            else if (orderNum.startsWith('F')) newData.businessUnit = 'FLD';
-            else if (orderNum.startsWith('SMT')) newData.businessUnit = 'SMT';
-          }
+          const autoBU = getBUFromOrderNumber(existingRecord.orderNumber);
+          if (autoBU) newData.businessUnit = autoBU;
           
           if (existingRecord.receiptDate) {
             const autoReqDate = addBusinessDays(existingRecord.receiptDate, 5);
@@ -1320,13 +1339,8 @@ export default function App() {
       }
 
       if (name === 'orderNumber') {
-        const orderNum = finalValue.toUpperCase();
-        if (orderNum.startsWith('P1')) newData.businessUnit = 'PMD';
-        else if (orderNum.startsWith('UHP') || orderNum.startsWith('SMT')) newData.businessUnit = 'SMT';
-        else if (orderNum.startsWith('P3') || orderNum.startsWith('PG')) newData.businessUnit = 'PG';
-        else if (orderNum.startsWith('P4')) newData.businessUnit = 'PT';
-        else if (orderNum.startsWith('T')) newData.businessUnit = 'TMD';
-        else if (orderNum.startsWith('F')) newData.businessUnit = 'FLD';
+        const autoBU = getBUFromOrderNumber(finalValue);
+        if (autoBU) newData.businessUnit = autoBU;
       }
       if (name === 'receiptDate') {
         const autoReqDate = addBusinessDays(finalValue, 5);
@@ -1370,9 +1384,22 @@ export default function App() {
       return;
     }
 
-    const docId = String(formData.id || Date.now());
-    await setDoc(doc(db, getCollectionPath(), docId), { ...formData, id: docId });
-    setIsFormOpen(false);
+    if (!formData.asNumber || !String(formData.asNumber).trim()) {
+      customAlert('접수번호를 입력해주세요.');
+      return;
+    }
+
+    // 화면 표시용 계산값은 DB에 저장하지 않음
+    const { complianceStatus, delayDays, duration, processDetailTypes, ...saveData } = formData;
+    const docId = String(saveData.id || Date.now());
+    try {
+      await setDoc(doc(db, getCollectionPath(), docId), { ...saveData, id: docId });
+      setIsFormOpen(false);
+      customAlert('저장되었습니다.');
+    } catch (error) {
+      console.error('Save Error:', error);
+      customAlert('저장 중 오류가 발생했습니다. 다시 시도해주세요.');
+    }
   };
 
   const handleDeletePrepare = (id, e) => {
@@ -1412,17 +1439,23 @@ export default function App() {
       customAlert('데이터베이스 연결이 안되어 업로드할 수 없습니다.');
       return;
     }
-    records.forEach(async (record) => {
-      await setDoc(doc(db, getCollectionPath(), String(record.id)), record);
+    customAlert(`${records.length}건 업로드 중입니다...`);
+    Promise.allSettled(
+      records.map(record => setDoc(doc(db, getCollectionPath(), String(record.id)), record))
+    ).then(results => {
+      const failed = results.filter(r => r.status === 'rejected').length;
+      if (failed > 0) customAlert(`업로드 완료: 성공 ${records.length - failed}건 / 실패 ${failed}건`);
+      else customAlert(`${records.length}건의 데이터가 업로드되었습니다.`);
     });
-    customAlert(`${records.length}건의 데이터를 성공적으로 업로드 중입니다.`);
   };
 
   // --- PDF 파싱 기능 (Y좌표 기반 구조화 + Regex 혼합 엔진) ---
   const parsePDF = async (e) => {
     const file = e.target.files[0];
-    if (!file || !window.pdfjsLib) {
+    if (!file) return; // 파일 선택 취소
+    if (!window.pdfjsLib) {
       customAlert('PDF 파싱 모듈이 로드 중입니다. 잠시 후 다시 시도해주세요.');
+      e.target.value = null;
       return;
     }
 
@@ -1471,14 +1504,7 @@ export default function App() {
       const receiptDate = `${yy}.${mm}.${dd}`;
       const reqDeliveryDate = addBusinessDays(receiptDate, 5);
 
-      let businessUnit = 'PMD';
-      const orderNumUpper = orderNumber.toUpperCase();
-      if (orderNumUpper.startsWith('P1')) businessUnit = 'PMD';
-      else if (orderNumUpper.startsWith('UHP') || orderNumUpper.startsWith('P3')) businessUnit = 'PG';
-      else if (orderNumUpper.startsWith('P4')) businessUnit = 'PT';
-      else if (orderNumUpper.startsWith('T')) businessUnit = 'TMD';
-      else if (orderNumUpper.startsWith('F')) businessUnit = 'FLD';
-      else if (orderNumUpper.startsWith('SMT')) businessUnit = 'SMT';
+      const businessUnit = getBUFromOrderNumber(orderNumber) || 'PMD';
 
       let lines = [];
       let currentLine = [];
@@ -1693,7 +1719,8 @@ export default function App() {
           else if (cols[19 + offset] && cols[19 + offset].includes('●')) repairMethod = '수리취소';
           else repairMethod = '';
 
-          let claimType = '일반 A/S'; 
+          // 고객불만 표시(●)가 있으면 고객불만으로 가져옴 (기존에는 항상 일반 A/S로 들어갔음)
+          let claimType = (cols[22 + offset] && cols[22 + offset].includes('●')) ? '고객불만' : '일반 A/S';
 
           let costRaw = (cols[20 + offset] || '').replace(/[₩\s,\-]/g, '');
           let cost = (costRaw && !isNaN(costRaw)) ? Number(costRaw) : null;
@@ -1704,15 +1731,7 @@ export default function App() {
           if (hasBUColumnAt2) bu = cols[2] ? cols[2].trim() : '';
           else bu = cols[25] ? cols[25].trim() : '';
 
-          if (!bu && orderNumber) {
-            const orderNum = orderNumber.toUpperCase();
-            if (orderNum.startsWith('P1')) bu = 'PMD';
-            else if (orderNum.startsWith('UHP') || orderNum.startsWith('SMT')) bu = 'SMT';
-            else if (orderNum.startsWith('P3') || orderNum.startsWith('PG')) bu = 'PG';
-            else if (orderNum.startsWith('P4')) bu = 'PT';
-            else if (orderNum.startsWith('T')) bu = 'TMD';
-            else if (orderNum.startsWith('F')) bu = 'FLD'; 
-          }
+          if (!bu && orderNumber) bu = getBUFromOrderNumber(orderNumber);
 
           let ptBoard = '';
           if (!hasBUColumnAt2 && cols[26]) ptBoard = cols[26].trim();
@@ -1834,13 +1853,32 @@ export default function App() {
   const endPage = Math.min(startPage + maxVisiblePages - 1, totalPages);
   const visiblePages = Array.from({ length: endPage - startPage + 1 }, (_, i) => startPage + i);
 
+  // 엑셀 라이브러리 로드 (PDF.js와 같은 script 태그 방식 → 환경에 상관없이 window.XLSX 사용)
+  const loadXLSX = () => new Promise((resolve, reject) => {
+    if (window.XLSX && window.XLSX.utils) return resolve(window.XLSX);
+    const sources = [
+      'https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.bundle.js',
+      'https://unpkg.com/xlsx-js-style@1.2.0/dist/xlsx.bundle.js'
+    ];
+    const tryLoad = (idx) => {
+      if (idx >= sources.length) return reject(new Error('엑셀 라이브러리를 불러오지 못했습니다.'));
+      const script = document.createElement('script');
+      script.src = sources[idx];
+      script.async = true;
+      script.onload = () => (window.XLSX && window.XLSX.utils) ? resolve(window.XLSX) : tryLoad(idx + 1);
+      script.onerror = () => { script.remove(); tryLoad(idx + 1); };
+      document.body.appendChild(script);
+    };
+    tryLoad(0);
+  });
+
   const exportToExcel = async () => {
     try {
-      const XLSX = await import('https://esm.sh/xlsx-js-style');
-      const targetData = activeTab === '집계' || activeTab === '보고서' ? allowedProcessedData : filteredData;
-      
+      const XLSX = await loadXLSX();
+      const targetData = exportTargetData;
+
       const wsData = [
-        ["[2026년 A/S 처리관리대장]", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""],
+        [`[${new Date().getFullYear()}년 A/S 처리관리대장]`, "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""],
         ["접수번호", "수주번호", "사업부", "대리점명", "업체명", "MODEL", "불량\n수량", "하자내용", "SERIAL No.", "출고일자", "기존\n주문번호", "처리 방법", "", "", "접수일", "납기\n요구일", "처리\n완료일", "처리", "", "", "", "비용", "원인 분석", "", "제품 원인", "처리내역"],
         ["", "", "", "", "", "", "", "", "", "", "", "견적\n후\n착수", "선\n조치", "출장", "", "", "", "무상", "유상", "수리\n불가", "수리\n취소", "", "일반\nA/S", "고객\n불만", "", ""]
       ];
@@ -1937,13 +1975,28 @@ export default function App() {
 
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, "AS 접수대장");
-      XLSX.writeFile(wb, `AS관리대장_${new Date().toISOString().slice(0,10)}.xlsx`);
+      // writeFile 대신 직접 Blob으로 다운로드 (CSV 다운로드와 같은 방식)
+      const wbArray = XLSX.write(wb, { bookType: 'xlsx', type: 'array', cellStyles: true });
+      const blob = new Blob([wbArray], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      downloadBlob(blob, `AS관리대장_${new Date().toISOString().slice(0,10)}.xlsx`);
       customAlert("색상과 서식이 유지된 엑셀 파일이 다운로드되었습니다!");
 
     } catch (error) {
-      console.error(error);
-      customAlert("엑셀 변환 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.");
+      console.error("Excel Export Error:", error);
+      customAlert(`엑셀 변환 중 오류가 발생했습니다: ${error.message || error}`);
     }
+  };
+
+  // 공통 파일 다운로드 함수
+  const downloadBlob = (blob, filename) => {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.setAttribute("href", url);
+    link.setAttribute("download", filename);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const exportToCSV = async () => {
@@ -1951,7 +2004,7 @@ export default function App() {
     const header2 = ',,,,,,,,,,견적 후 착수,선 조치,출장,,,,무상,유상,수리 불가,수리 취소,,일반 A/S,고객 불만,,,,\n';
     
     let csvContent = header1 + header2;
-    const targetData = activeTab === '집계' || activeTab === '보고서' ? allowedProcessedData : filteredData;
+    const targetData = exportTargetData;
 
     targetData.forEach(row => {
       const costVal = row.cost != null && row.cost !== '' ? row.cost : '';
@@ -1995,14 +2048,14 @@ export default function App() {
   };
 
   const exportToHTML = () => {
-    const targetData = activeTab === '집계' || activeTab === '보고서' ? allowedProcessedData : filteredData;
+    const targetData = exportTargetData;
 
     const htmlContent = `
       <!DOCTYPE html>
       <html lang="ko">
       <head>
         <meta charset="UTF-8">
-        <title>[2026년 A/S 처리관리대장]</title>
+        <title>[${new Date().getFullYear()}년 A/S 처리관리대장]</title>
         <style>
           @page { size: landscape; margin: 10mm; }
           body, table, th, td { font-family: '맑은 고딕', 'Malgun Gothic', Tahoma, sans-serif; font-size: 10pt; color: #000; }
@@ -2031,7 +2084,7 @@ export default function App() {
         </style>
       </head>
       <body>
-        <h1>[2026년 A/S 처리관리대장]</h1>
+        <h1>[${new Date().getFullYear()}년 A/S 처리관리대장]</h1>
         <div class="summary">출력일시: ${new Date().toLocaleString()} | 대상: 총 ${targetData.length}건</div>
         <table>
           <thead>
@@ -2120,7 +2173,7 @@ export default function App() {
   };
 
   const exportToASReportHTML = (lang = 'ko') => {
-    const targetData = activeTab === '집계' || activeTab === '보고서' ? allowedProcessedData : filteredData;
+    const targetData = exportTargetData;
 
     const translateToEn = (text) => {
       if (!text) return '-';
@@ -2232,9 +2285,9 @@ export default function App() {
               
               return `
               <tr>
-                <td class="text-center font-bold"><strong>${row.asNumber}</strong></td>
-                <td>${row.agencyName}<br/><span style="color:#64748b; font-size:9pt;">${row.companyName}</span></td>
-                <td class="text-center">${row.model}<br/><strong>(${row.qtyDefect}${headers.qtyUnit})</strong></td>
+                <td class="text-center font-bold"><strong>${row.asNumber || ''}</strong></td>
+                <td>${row.agencyName || '-'}<br/><span style="color:#64748b; font-size:9pt;">${row.companyName || ''}</span></td>
+                <td class="text-center">${row.model || '-'}<br/><strong>(${row.qtyDefect || 1}${headers.qtyUnit})</strong></td>
                 <td><span class="claim-badge">${claimTypeStr}</span><br/>${defectStr}</td>
                 <td>${causeStr}</td>
                 <td class="text-center highlight-cell">
@@ -2597,7 +2650,7 @@ export default function App() {
         ) : activeTab === '보고서' && isQM ? (
           <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-10 animate-in fade-in duration-300">
              <h2 className="text-2xl font-bold text-gray-900 mb-2">데이터 백업 및 내보내기</h2>
-             <p className="text-gray-500 mb-8">현재 필터 조건에 맞는 <span className="font-bold text-blue-600">{filteredData.length}건</span>의 데이터를 백업할 수 있습니다.</p>
+             <p className="text-gray-500 mb-8">전체 <span className="font-bold text-blue-600">{exportTargetData.length}건</span>의 데이터를 백업할 수 있습니다.</p>
              <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-12">
                 <div onClick={() => fileInputRef.current.click()} className="py-8 px-6 border rounded-2xl hover:border-blue-500 hover:shadow-lg cursor-pointer bg-white group flex flex-col items-center">
                   <div className="w-14 h-14 bg-blue-50 rounded-full flex items-center justify-center mb-3"><Upload className="w-6 h-6 text-blue-600" /></div>
@@ -3071,6 +3124,21 @@ export default function App() {
               <div className="flex gap-3">
                  <button onClick={() => setItemToDelete(null)} className="flex-1 py-3 border rounded-xl font-bold hover:bg-gray-50">취소</button>
                  <button onClick={executeDelete} className="flex-1 py-3 bg-red-600 text-white rounded-xl font-bold shadow-lg hover:bg-red-700">삭제하기</button>
+              </div>
+           </div>
+        </div>
+      )}
+
+      {/* 영구 삭제 확인 모달 (기존 코드에 없어서 '영구 삭제' 버튼이 동작하지 않았음) */}
+      {itemToPermanentDelete && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
+           <div className="bg-white p-8 rounded-2xl shadow-2xl max-w-sm w-full text-center animate-in zoom-in-95 duration-200">
+              <AlertCircle className="w-16 h-16 text-red-600 mx-auto mb-4" />
+              <h3 className="text-xl font-bold mb-2">영구 삭제하시겠습니까?</h3>
+              <p className="text-gray-500 text-sm mb-6">영구 삭제된 데이터는 복구할 수 없습니다.</p>
+              <div className="flex gap-3">
+                 <button onClick={() => setItemToPermanentDelete(null)} className="flex-1 py-3 border rounded-xl font-bold hover:bg-gray-50">취소</button>
+                 <button onClick={executePermanentDelete} className="flex-1 py-3 bg-red-700 text-white rounded-xl font-bold shadow-lg hover:bg-red-800">영구 삭제</button>
               </div>
            </div>
         </div>
